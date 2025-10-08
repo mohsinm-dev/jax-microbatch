@@ -28,8 +28,8 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/yourusername/jax-microbatch"
-Issues = "https://github.com/yourusername/jax-microbatch/issues"
+Repository = "https://github.com/mohsinm-dev/jax-microbatch"
+Issues = "https://github.com/mohsinm-dev/jax-microbatch/issues"
 
 
 [project.optional-dependencies]

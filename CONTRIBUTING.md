@@ -6,7 +6,7 @@ We welcome contributions to jax-microbatch! This document provides guidelines fo
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/yourusername/jax-microbatch.git
+   git clone https://github.com/mohsinm-dev/jax-microbatch.git
    cd jax-microbatch
    ```
 
