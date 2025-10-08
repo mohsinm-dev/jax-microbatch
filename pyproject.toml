@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+
+[project]
+name = "jax-microbatch"
+version = "0.1.0"
+description = "A tiny, pjit-friendly gradient accumulation utility for JAX"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Mohsin Mehmood" }]
+requires-python = ">=3.12"
+dependencies = [
+"jax>=0.4.31",
+"jaxlib>=0.4.31",
+]
+keywords = ["jax", "microbatch", "gradient accumulation", "pjit", "pmap", "lax.scan"]
+classifiers = [
+"Programming Language :: Python :: 3",
+"Programming Language :: Python :: 3 :: Only",
+"Programming Language :: Python :: 3.12",
+"License :: OSI Approved :: MIT License",
+"Topic :: Scientific/Engineering :: Artificial Intelligence",
+"Development Status :: 3 - Alpha",
+"Intended Audience :: Developers",
+"Intended Audience :: Science/Research",
+]
+
+[project.urls]
+Repository = "https://github.com/yourusername/jax-microbatch"
+Issues = "https://github.com/yourusername/jax-microbatch/issues"
+
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=7.0",
+  "ruff>=0.5",
+  "mypy>=1.8",
+  "pylint>=3.0",
+]
+
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jax_microbatch"]
+
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E402"]  # Module level import not at top of file (we have module docstrings)
+
+
+[tool.mypy]
+python_version = "3.12"
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unused_configs = true
+no_implicit_optional = true
+strict = true
+
+
+[tool.pylint.MAIN]
+py-version = 3.12
