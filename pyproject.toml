@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "jax-microbatch"
-version = "0.1.0"
+version = "0.1.1"
 description = "A tiny, pjit-friendly gradient accumulation utility for JAX"
 readme = "README.md"
 license = { text = "MIT" }

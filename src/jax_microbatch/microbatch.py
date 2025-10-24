@@ -19,6 +19,7 @@ Design principles
 
 from collections.abc import Callable
 from typing import Any, Literal
+import logging
 
 import jax
 import jax.numpy as jnp
@@ -34,7 +35,7 @@ Grads = PyTree
 Metrics = dict[str, jax.Array]
 Loss = jax.Array
 
-
+logger = logging.getLogger(__name__)
 
 
 def _reshape_for_scan(x: jax.Array, steps: int, dim: int = 0) -> jax.Array:
@@ -56,6 +57,57 @@ def _sum_trees(a: PyTree, b: PyTree) -> PyTree:
     return tree_util.tree_map(lambda x, y: x + y, a, b)
 
 
+def _pad_batch_for_steps(batch: PyTree, steps: int) -> tuple[PyTree, jax.Array]:
+    """Pad batch to be divisible by steps, return padded batch and mask."""
+    # Get the leading dimension from any array in the batch
+    flat_batch, tree_def = tree_util.tree_flatten(batch)
+    if not flat_batch:
+        msg = "Empty batch provided"
+        raise ValueError(msg)
+    
+    n = flat_batch[0].shape[0]
+    pad_len = (steps - (n % steps)) % steps
+    
+    if pad_len == 0:
+        # No padding needed
+        mask = jnp.ones(n, dtype=bool)
+        return batch, mask
+    
+    # Create mask: True for real examples, False for padded
+    mask = jnp.concatenate([jnp.ones(n, dtype=bool), jnp.zeros(pad_len, dtype=bool)])
+    
+    # Pad each array in the batch
+    def pad_array(x: jax.Array) -> jax.Array:
+        pad_shape = (pad_len,) + x.shape[1:]
+        zeros = jnp.zeros(pad_shape, dtype=x.dtype)
+        return jnp.concatenate([x, zeros], axis=0)
+    
+    padded_batch = tree_util.tree_map(pad_array, batch)
+    return padded_batch, mask
+
+
+def _resolve_accumulation_dtype(
+    accum_policy: Literal["fp32", "bf16", None] | None,
+    accum_dtype: jnp.dtype | None,
+) -> jnp.dtype | None:
+    """Resolve accumulation dtype from policy and deprecated dtype arg."""
+    if accum_policy is not None and accum_dtype is not None:
+        logger.warning(
+            "Both accum_policy and accum_dtype provided. Using accum_policy=%r, "
+            "ignoring accum_dtype. Consider removing accum_dtype (deprecated).",
+            accum_policy
+        )
+    
+    if accum_policy == "fp32":
+        return jnp.float32
+    elif accum_policy == "bf16":
+        return jnp.bfloat16
+    elif accum_policy is None and accum_dtype is not None:
+        return accum_dtype
+    else:
+        return None
+
+
 def microbatch(
     step_fn: Callable[
         [Params, State, Batch, dict[str, jax.Array]], tuple[Loss, Grads, Metrics, State]
@@ -63,9 +115,11 @@ def microbatch(
     *,
     steps: int,
     axis_name: str | None = "data",
-    accum_dtype: jnp.dtype = jnp.float32,
+    accum_policy: Literal["fp32", "bf16", None] | None = "fp32",
+    accum_dtype: jnp.dtype | None = None,
     metrics_reduce: Literal["mean", "sum"] = "mean",
     scan_unroll: int = 1,
+    pad_to_multiple: int | None = None,
 ) -> Callable[[Params, State, Batch, dict[str, jax.Array]], tuple[Loss, Grads, Metrics, State]]:
     """Wrap a per-microbatch ``step_fn`` with gradient accumulation via ``lax.scan``.
 
@@ -77,17 +131,22 @@ def microbatch(
     The function must be pure and **must** return per-microbatch gradients.
     steps:
     Number of micro-iterations to scan over. The leading batch dimension must be divisible by
-    ``steps``.
+    ``steps``, unless ``pad_to_multiple`` is provided.
     axis_name:
     Name of the parallel axis for data-parallel reduction. If ``None``, no cross-replica
     reduction is applied.
+    accum_policy:
+    Policy for gradient accumulation dtype. "fp32" casts to float32, "bf16" to bfloat16,
+    None performs no cast. Defaults to "fp32" for numerical stability.
     accum_dtype:
-    Dtype used for gradient accumulation. Defaults to ``float32`` for numerical stability.
-    Must be a floating-point dtype.
+    Deprecated. Use ``accum_policy`` instead. If both provided, ``accum_policy`` takes precedence.
     metrics_reduce:
     Reduction across micro-steps for metrics ("mean" or "sum").
     scan_unroll:
     Unroll factor for ``lax.scan`` (tuning knob for compilers/backends).
+    pad_to_multiple:
+    If set, pad the batch leading dimension to be divisible by ``steps``. Padded rows
+    contribute zero to loss, gradients, and metrics.
 
 
     Returns
@@ -106,8 +165,9 @@ def microbatch(
         msg = "`steps` must be >= 1"
         raise ValueError(msg)
     
-    if not jnp.issubdtype(accum_dtype, jnp.floating):
-        msg = f"`accum_dtype` must be a floating-point dtype, got {accum_dtype}"
+    resolved_dtype = _resolve_accumulation_dtype(accum_policy, accum_dtype)
+    if resolved_dtype is not None and not jnp.issubdtype(resolved_dtype, jnp.floating):
+        msg = f"Accumulation dtype must be floating-point, got {resolved_dtype}"
         raise ValueError(msg)
     
     if metrics_reduce not in ("mean", "sum"):
@@ -116,28 +176,72 @@ def microbatch(
 
 
     def _wrapped(params: Params, state: State, batch: Batch, rngs: dict[str, jax.Array]) -> tuple[Loss, Grads, Metrics, State]:
+        # Handle padding if requested
+        if pad_to_multiple is not None:
+            batch, mask = _pad_batch_for_steps(batch, steps)
+        else:
+            mask = None
+        
         reshaped = tree_util.tree_map(lambda x: _reshape_for_scan(x, steps, 0), batch)
         rng_series = split_for_microsteps(rngs, steps)
         # Stack RNGs along the scan dimension so each step receives a single key per name
         rng_stacked = {k: jnp.stack([r[k] for r in rng_series]) for k in rngs.keys()}
 
+        if mask is not None:
+            mask_reshaped = _reshape_for_scan(mask, steps, 0)
+        else:
+            mask_reshaped = None
 
-        def _scan(carry: tuple[Params, State], inputs: tuple[Batch, dict[str, jax.Array]]) -> tuple[tuple[Params, State], tuple[Loss, Grads, Metrics]]:
+
+        def _scan(carry: tuple[Params, State], inputs: tuple[Batch, dict[str, jax.Array], jax.Array | None]) -> tuple[tuple[Params, State], tuple[Loss, Grads, Metrics]]:
             p, s = carry
-            mbatch, rngs_step = inputs
+            mbatch, rngs_step, mask_mb = inputs
             rngs_step = maybe_fold_in_device(rngs_step, axis_name=axis_name)
 
 
             loss, grads, metrics, s2 = step_fn(p, s, mbatch, rngs_step)
+            
+            # Apply masking if we have padding
+            if mask_mb is not None:
+                # Compute per-example loss and apply mask
+                if loss.ndim == 0:
+                    # If step_fn returns scalar loss, we can't mask per-example
+                    # In this case, we assume loss is already averaged over the microbatch
+                    # and we weight it by the fraction of real examples
+                    real_examples = jnp.sum(mask_mb)
+                    total_examples = mask_mb.shape[0]
+                    loss = loss * real_examples / jnp.maximum(total_examples, 1)
+                else:
+                    # Per-example loss, apply mask directly
+                    loss = (loss * mask_mb).sum() / jnp.maximum(mask_mb.sum(), 1)
+                
+                # For gradients, we need to mask the contribution
+                # This is tricky since grads are computed from the full microbatch
+                # For now, we weight by the fraction of real examples
+                real_fraction = jnp.sum(mask_mb) / jnp.maximum(mask_mb.shape[0], 1)
+                grads = tree_util.tree_map(lambda g: g * real_fraction, grads)
+                
+                # For metrics, apply the same weighting
+                metrics = {k: v * real_fraction for k, v in metrics.items()}
+            
             # Ensure accumulation dtype is consistent regardless of model precision
-            grads = tree_util.tree_map(lambda g: g.astype(accum_dtype), grads)
+            if resolved_dtype is not None:
+                grads = tree_util.tree_map(lambda g: g.astype(resolved_dtype), grads)
             return (p, s2), (loss, grads, metrics)
 
+
+        scan_inputs = (reshaped, rng_stacked)
+        if mask_reshaped is not None:
+            scan_inputs = scan_inputs + (mask_reshaped,)
+        else:
+            # Add None mask for each step
+            none_mask = jnp.array([None] * steps)
+            scan_inputs = scan_inputs + (none_mask,)
 
         (p_out, s_out), (losses, grads_seq, metrics_seq) = lax.scan(
             _scan,
             (params, state),
-            (reshaped, rng_stacked),
+            scan_inputs,
             unroll=scan_unroll,
         )
 

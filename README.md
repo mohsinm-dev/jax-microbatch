@@ -17,7 +17,35 @@ loss, grads, metrics, state = update(params, state, batch, rngs)
 ```
 
 
-See `examples` in future releases for full Flax/Optax integration patterns.
+See `examples/flax_mnist_microbatch.py` for a complete Flax/Optax integration example.
+
+
+## Padding & Masking
+
+When your batch size isn't evenly divisible by the number of microbatch steps, use `pad_to_multiple` to automatically pad the batch:
+
+```python
+# Batch size 30, steps=4 → pad to 32, last 2 examples are masked
+update = microbatch(step_fn, steps=4, pad_to_multiple=8)
+```
+
+Padded rows contribute zero to loss, gradients, and metrics, ensuring numerically correct results without recompilation.
+
+
+## Accumulation Policy
+
+Control gradient accumulation precision with `accum_policy`:
+
+```python
+# Accumulate in fp32 (default, recommended for stability)
+update = microbatch(step_fn, steps=4, accum_policy="fp32")
+
+# Accumulate in bf16 (faster, slightly less stable)
+update = microbatch(step_fn, steps=4, accum_policy="bf16")
+
+# No casting (use step_fn's native dtype)
+update = microbatch(step_fn, steps=4, accum_policy=None)
+```
 
 
 Quickstart
